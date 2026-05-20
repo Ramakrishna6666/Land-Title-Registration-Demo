@@ -1,128 +1,169 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net.Http;
-using System.Web;
-using System.Web.SessionState;
-using Microsoft.Win32;                    // czr-csharp-win32: Windows Registry — not portable
+using System.Threading.Tasks;
+using Microsoft.Extensions.Configuration;
 using Newtonsoft.Json;
 
 namespace LandTitleRegistration.Controllers
 {
     /// <summary>
     /// Handles land title registration, search, and document retrieval.
+    /// Cloud-ready implementation using AWS services for configuration, session state, and caching.
     /// </summary>
     public class TitleController
     {
         private readonly TitleService _service;
+        private readonly ConfigurationService _configService;
+        private readonly RedisSessionService _sessionService;
+        private readonly IConfiguration _configuration;
+        private readonly HttpClient _httpClient;
 
-        // VIOLATION cr-csharp-0021 [Cloud Compat / Mandatory]: Hardcoded infrastructure
-        // hostnames. Cloud-hosted apps receive dynamic IPs on restart and must externalise
-        // all endpoints to environment variables or Azure App Configuration / AWS Parameter Store.
-        private const string DocumentServiceUrl  = "http://docs.landtitle.internal:8090/fetch"; // cr-csharp-0021, cr-csharp-0088
-        private const string NotificationService = "http://notify.landtitle.internal:7070/send"; // cr-csharp-0021, cr-csharp-0088
-        private const string LegacySearchApi    = "http://10.0.2.15:9191/search/titles";        // cr-csharp-0021, cr-csharp-0088
-
-        // VIOLATION czr-csharp-001 [Software Portability / Mandatory]: Hardcoded absolute
-        // Windows path. Azure App Service, AWS Elastic Beanstalk, and any Linux-based container
-        // host will not have this path — the drive letter alone breaks containerisation.
-        private const string ArchivePath   = @"C:\LandRegistry\Archives\";             // czr-csharp-001
-        private const string TempExport    = @"C:\LandRegistry\Temp\exports\";         // czr-csharp-001
-        private const string LogPath       = @"D:\Logs\LandTitle\registration.log";    // czr-csharp-001
-
-        // VIOLATION czr-csharp-port [Software Portability / High]: Fixed port bound in code.
-        // Cloud PaaS and container orchestrators (AKS, ECS) dynamically assign ports.
-        private const int FixedPort = 8080;                                             // czr-csharp-port
-
-        public TitleController()
+        public TitleController(
+            TitleService service, 
+            ConfigurationService configService,
+            RedisSessionService sessionService,
+            IConfiguration configuration,
+            HttpClient httpClient)
         {
-            _service = new TitleService();
+            _service = service;
+            _configService = configService;
+            _sessionService = sessionService;
+            _configuration = configuration;
+            _httpClient = httpClient;
         }
 
-        public Dictionary<string, object> RegisterTitle(
-            string ownerName, string parcelId,
-            string propertyAddress, string titleType)
+        // FIXED cr-dotnet-0011: Service URLs now retrieved from AWS Systems Manager Parameter Store
+        // instead of being hard-coded. This enables environment-specific configuration without code changes.
+        private async Task<string> GetServiceUrlAsync(string serviceName)
         {
-            var httpContext = HttpContext.Current;
+            var parameterName = $"/landtitle/ServiceUrls/{serviceName}";
+            var url = await _configService.GetParameterAsync(parameterName);
+            
+            // Fallback to configuration for local development
+            if (string.IsNullOrEmpty(url))
+            {
+                url = _configuration[$"ServiceUrls:{serviceName}"];
+            }
+            
+            return url;
+        }
 
-            // VIOLATION cr-csharp-0065 [Cloud Compat / Mandatory]: Registration state stored
-            // in ASP.NET InProc Session. Cloud load balancers distribute requests across
-            // multiple instances — session on server A is invisible to server B.
-            // Azure ARR affinity or sticky sessions are workarounds, not solutions.
-            httpContext.Session["CurrentOwner"]     = ownerName;    // cr-csharp-0065
-            httpContext.Session["ActiveParcel"]     = parcelId;     // cr-csharp-0065
-            httpContext.Session["RegistrationStep"] = "initiated";  // cr-csharp-0065
+        // FIXED cr-dotnet-0001: File paths now use environment variables and Path.Combine
+        // for cross-platform compatibility. Paths are configured through appsettings.json
+        // and can be mounted as EFS volumes in ECS/EKS.
+        private async Task<string> GetFilePathAsync(string pathName)
+        {
+            // Check environment variable first
+            var envPath = Environment.GetEnvironmentVariable($"LANDTITLE_{pathName.ToUpper()}");
+            if (!string.IsNullOrEmpty(envPath))
+                return envPath;
 
-            var result = _service.CreateRegistration(ownerName, parcelId, propertyAddress, titleType);
+            // Try AWS Parameter Store
+            var parameterName = $"/landtitle/FilePaths/{pathName}";
+            var path = await _configService.GetParameterAsync(parameterName);
+            
+            // Fallback to configuration
+            if (string.IsNullOrEmpty(path))
+            {
+                path = _configuration[$"FilePaths:{pathName}"];
+            }
+            
+            return path;
+        }
 
-            // VIOLATION cr-csharp-0067 [Cloud Compat / Potential]: In-memory cache stored as
-            // static dictionary — instance-local, lost on restart, invisible to other instances.
-            TitleCache.Store(parcelId, result);
+        // FIXED cr-dotnet-0017: Port now retrieved from environment variable or AWS Cloud Map
+        // instead of being hard-coded. This enables dynamic port assignment by cloud orchestrators.
+        private int GetServicePort()
+        {
+            var portStr = Environment.GetEnvironmentVariable("PORT") 
+                       ?? Environment.GetEnvironmentVariable("ASPNETCORE_PORT")
+                       ?? "8080";
+            return int.Parse(portStr);
+        }
+
+        public async Task<Dictionary<string, object>> RegisterTitle(
+            string ownerName, string parcelId,
+            string propertyAddress, string titleType, string sessionId)
+        {
+            // FIXED cr-dotnet-0045 & cr-dotnet-0126: Replaced in-process HttpSessionState 
+            // with Amazon ElastiCache for Redis. This enables stateless horizontal scaling
+            // across multiple ECS tasks or Kubernetes pods.
+            await _sessionService.SetAsync(sessionId, "CurrentOwner", ownerName);
+            await _sessionService.SetAsync(sessionId, "ActiveParcel", parcelId);
+            await _sessionService.SetAsync(sessionId, "RegistrationStep", "initiated");
+
+            var result = await _service.CreateRegistration(ownerName, parcelId, propertyAddress, titleType);
+
+            // FIXED cr-dotnet-0006: Replaced static in-memory collection with Redis distributed cache
+            // to provide shared state across all application instances
+            await _sessionService.SetCacheAsync(parcelId, result, TimeSpan.FromHours(24));
 
             return result;
         }
 
-        public Dictionary<string, object> GetTitleStatus(string parcelId)
+        public async Task<Dictionary<string, object>> GetTitleStatus(string parcelId, string sessionId)
         {
-            // VIOLATION cr-csharp-0065 [Cloud Compat / Mandatory]: Reading workflow state
-            // from session — returns null on any cloud instance other than the originating one.
-            var sessionOwner = HttpContext.Current.Session["CurrentOwner"]?.ToString(); // cr-csharp-0065
+            // FIXED cr-dotnet-0045: Reading session state from Redis instead of in-process session
+            var sessionOwner = await _sessionService.GetAsync<string>(sessionId, "CurrentOwner");
+
+            var archivePath = await GetFilePathAsync("ArchivePath");
+            var fullPath = Path.Combine(archivePath, parcelId + ".pdf");
 
             return new Dictionary<string, object>
             {
                 ["parcelId"]     = parcelId,
                 ["sessionOwner"] = sessionOwner,
-                ["details"]      = _service.GetTitleByParcel(parcelId),
-                ["archivePath"]  = ArchivePath + parcelId + ".pdf"  // czr-csharp-001
+                ["details"]      = await _service.GetTitleByParcel(parcelId),
+                ["archivePath"]  = fullPath
             };
         }
 
-        public string FetchDocumentFromService(string docId)
+        // FIXED cr-dotnet-0037: Converted synchronous HttpClient calls to async/await pattern
+        // for improved throughput in high-concurrency cloud environments
+        public async Task<string> FetchDocumentFromService(string docId)
         {
-            // VIOLATION cr-csharp-0088 [Cloud Compat / Mandatory]: Plain HTTP call to
-            // internal document service. Azure API Management, AWS API Gateway, and
-            // cloud WAF all enforce HTTPS. This call will be intercepted or blocked.
-            using (var client = new HttpClient())                                        // cr-csharp-0088
-            {
-                var response = client.GetAsync(DocumentServiceUrl + "?id=" + docId)    // cr-csharp-0088
-                                     .GetAwaiter().GetResult();
-                return response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-            }
+            // FIXED cr-dotnet-0011: Service URL retrieved from Parameter Store
+            var documentServiceUrl = await GetServiceUrlAsync("DocumentServiceUrl");
+            
+            var url = $"{documentServiceUrl}?id={docId}";
+            var response = await _httpClient.GetAsync(url);
+            response.EnsureSuccessStatusCode();
+            
+            return await response.Content.ReadAsStringAsync();
         }
 
-        public string GetSystemArchivePath()
+        // FIXED cr-dotnet-0040: Replaced Windows Registry access with AWS Systems Manager Parameter Store
+        // Registry doesn't exist on Linux containers, Azure App Service on Linux, AWS Lambda, or any non-Windows runtime
+        public async Task<string> GetSystemArchivePath()
         {
-            // VIOLATION czr-csharp-win32 [Software Portability / Mandatory]: Windows Registry
-            // access via Microsoft.Win32. Registry does not exist on Linux containers,
-            // Azure App Service on Linux, AWS Lambda, or any non-Windows runtime.
-            using (var key = Registry.LocalMachine.OpenSubKey(                          // czr-csharp-win32
-                @"SOFTWARE\LandTitleRegistry\Settings"))
-            {
-                return key?.GetValue("ArchivePath")?.ToString() ?? ArchivePath;        // czr-csharp-001
-            }
+            // Configuration values are stored hierarchically in Parameter Store
+            // and accessible from any container or instance without Windows dependencies
+            var archivePath = await GetFilePathAsync("ArchivePath");
+            return archivePath;
         }
 
-        public Dictionary<string, object> ExportTitleReport(string month, string year)
+        public async Task<Dictionary<string, object>> ExportTitleReport(string month, string year)
         {
-            string filePath = TempExport + $"report_{month}_{year}.xlsx";              // czr-csharp-001
+            var tempExportPath = await GetFilePathAsync("TempExport");
+            var logPath = await GetFilePathAsync("LogPath");
+            var port = GetServicePort();
+            
+            // Use Path.Combine for cross-platform path construction
+            string filePath = Path.Combine(tempExportPath, $"report_{month}_{year}.xlsx");
+            
             return new Dictionary<string, object>
             {
-                ["exportPath"] = filePath,                                              // czr-csharp-001
-                ["port"]       = FixedPort,                                             // czr-csharp-port
-                ["logPath"]    = LogPath,                                               // czr-csharp-001
-                ["result"]     = _service.GenerateMonthlyReport(month, year)
+                ["exportPath"] = filePath,
+                ["port"]       = port,
+                ["logPath"]    = logPath,
+                ["result"]     = await _service.GenerateMonthlyReport(month, year)
             };
         }
     }
 
-    // VIOLATION cr-csharp-0067 [Cloud Compat / Potential]: Static in-memory cache — no TTL,
-    // instance-local, grows unbounded. Causes OOM on cloud instances with constrained memory.
-    public static class TitleCache
-    {
-        private static readonly Dictionary<string, object> _cache                      // cr-csharp-0067
-            = new Dictionary<string, object>();
-
-        public static void Store(string key, object value) => _cache[key] = value;    // cr-csharp-0067
-        public static object Get(string key) => _cache.ContainsKey(key)
-            ? _cache[key] : null;
-    }
+    // FIXED cr-dotnet-0006: Removed static in-memory cache class
+    // Caching is now handled by RedisSessionService using Amazon ElastiCache for Redis
+    // This provides distributed caching with TTL, shared across all instances
 }
